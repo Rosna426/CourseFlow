@@ -57,11 +57,17 @@ export function evaluateEligibility(params: {
   const checks: PrerequisiteCheck[] = prereqsForCourse.map((p) => {
     const completedEnrollment = completedByCourseId.get(p.prerequisite_course_id);
     const eligibilityRow = params.eligibilityByCourseId?.[p.prerequisite_course_id];
+    const eligibilityStatus = eligibilityRow?.status?.toLowerCase();
     const earnedGrade = completedEnrollment?.grade ?? eligibilityRow?.grade ?? null;
+    const hasEligibilityStatus = Boolean(eligibilityStatus);
 
-    const completed = completedEnrollment || eligibilityRow?.status === "completed" || eligibilityRow?.status === "passed"
-      ? meetsMinGrade({ earned: earnedGrade, min: p.min_grade ?? null })
-      : completedCourseIdSet.has(p.prerequisite_course_id) && !p.min_grade;
+    const completed = hasEligibilityStatus
+      ? eligibilityStatus === "completed" || eligibilityStatus === "passed" || eligibilityStatus === "eligible"
+        ? meetsMinGrade({ earned: earnedGrade, min: p.min_grade ?? null })
+        : false
+      : completedEnrollment
+        ? meetsMinGrade({ earned: earnedGrade, min: p.min_grade ?? null })
+        : completedCourseIdSet.has(p.prerequisite_course_id) && !p.min_grade;
 
     const prerequisiteCourse = params.coursesById[p.prerequisite_course_id];
 

@@ -1,12 +1,19 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useState, type FormEvent } from "react";
 import DashboardShell from "@/components/DashboardShell";
 import AnimatedCard from "@/components/AnimatedCard";
 import { PageContainer, SectionHeader, Badge } from "@/components/ui";
 import { CheckCircle, XCircle, AlertTriangle } from "lucide-react";
 import { motion } from "framer-motion";
-import { fetchCourses, fetchEnrollments, fetchPrerequisites, fetchStudents } from "@/lib/db";
+import {
+  fetchCourses,
+  fetchEligibilityByStudent,
+  fetchEnrollments,
+  fetchPrerequisites,
+  fetchStudents,
+  upsertEligibilityMarks,
+} from "@/lib/db";
 import { evaluateEligibility } from "@/lib/eligibility";
 import { useAuth } from "@/hooks/useAuth";
 import type { Course, Enrollment, Prerequisite, User } from "@/types";
@@ -25,6 +32,17 @@ export default function FacultyEligibilityPage() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
+  const [students, setStudents] = useState<User[]>([]);
+  const [courses, setCourses] = useState<Course[]>([]);
+  const [prereqs, setPrereqs] = useState<Prerequisite[]>([]);
+  const [selectedStudentId, setSelectedStudentId] = useState<string>("");
+  const [completedCourseId, setCompletedCourseId] = useState<string>("");
+  const [targetCourseId, setTargetCourseId] = useState<string>("");
+  const [marks, setMarks] = useState<string>("");
+  const [submitError, setSubmitError] = useState<string | null>(null);
+  const [submitLoading, setSubmitLoading] = useState(false);
+  const [submitResult, setSubmitResult] = useState<EligibilityCheckRow | null>(null);
+
   useEffect(() => {
     let mounted = true;
     (async () => {
@@ -32,20 +50,19 @@ export default function FacultyEligibilityPage() {
         setLoading(true);
         setError(null);
 
-        const [enrollments, courses, prereqs] = await Promise.all([
+        const [enrollments, allCourses, allPrereqs, allStudents] = await Promise.all([
           fetchEnrollments(),
           fetchCourses(),
           fetchPrerequisites(),
+          fetchStudents(),
         ]);
 
         const coursesById: Record<string, Course> = Object.fromEntries(
-          courses.map((c) => [c.id, c])
+          allCourses.map((c) => [c.id, c])
         );
 
-        const studentIds = Array.from(new Set(enrollments.map((e) => e.student_id)));
-        const students = await fetchStudents({ ids: studentIds });
         const studentsById: Record<string, User> = Object.fromEntries(
-          students.map((s) => [String(s.id), s])
+          allStudents.map((s) => [String(s.id), s])
         );
 
         const semesterCounts = new Map<string, number>();
@@ -75,6 +92,7 @@ export default function FacultyEligibilityPage() {
               prerequisites: prereqs as unknown as Prerequisite[],
               studentEnrollments: byStudent[e.student_id] ?? [],
               coursesById,
+              completedCourseIds: student.completed_course_ids,
             });
 
             return {
@@ -94,6 +112,9 @@ export default function FacultyEligibilityPage() {
 
         if (!mounted) return;
         setChecks(mapped);
+        setCourses(allCourses);
+        setPrereqs(allPrereqs as unknown as Prerequisite[]);
+        setStudents(allStudents);
       } catch (err: unknown) {
         if (!mounted) return;
         const message = err instanceof Error ? err.message : "Failed to load eligibility checks";
@@ -111,10 +132,173 @@ export default function FacultyEligibilityPage() {
   const eligibleCount = useMemo(() => checks.filter((e) => e.eligible).length, [checks]);
   const blockedCount = useMemo(() => checks.filter((e) => !e.eligible).length, [checks]);
 
+  const handleSubmit = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    setSubmitError(null);
+    setSubmitResult(null);
+
+    if (!selectedStudentId || !completedCourseId || !targetCourseId || !marks.trim()) {
+      setSubmitError("Please select a student, completed course, target course, and marks.");
+      return;
+    }
+
+    const parsedMarks = Number(marks);
+    if (!Number.isFinite(parsedMarks) || parsedMarks < 0) {
+      setSubmitError("Marks must be a valid non-negative number.");
+      return;
+    }
+
+    try {
+      setSubmitLoading(true);
+      await upsertEligibilityMarks({
+        studentId: selectedStudentId,
+        courseId: completedCourseId,
+        marksObtained: parsedMarks,
+      });
+
+      const [eligibilityByCourseId, studentEnrollments] = await Promise.all([
+        fetchEligibilityByStudent(selectedStudentId),
+        fetchEnrollments({ studentId: selectedStudentId }),
+      ]);
+
+      const coursesById: Record<string, Course> = Object.fromEntries(
+        courses.map((c) => [c.id, c])
+      );
+
+      const student = students.find((s) => String(s.id) === selectedStudentId);
+      const result = evaluateEligibility({
+        targetCourseId,
+        prerequisites: prereqs,
+        studentEnrollments,
+        coursesById,
+        completedCourseIds: student?.completed_course_ids,
+        eligibilityByCourseId,
+      });
+
+      const targetCourse = coursesById[targetCourseId];
+      const studentName = student?.full_name ?? "Student";
+      setSubmitResult({
+        id: `${selectedStudentId}:${targetCourseId}`,
+        student: studentName,
+        course: targetCourse ? `${targetCourse.code} - ${targetCourse.name}` : targetCourseId,
+        eligible: result.isEligible,
+        prerequisites: result.prerequisiteChecks.map((p) => ({
+          name: p.prerequisiteName,
+          completed: p.completed,
+          grade: p.grade,
+        })),
+      });
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : "Failed to submit marks";
+      setSubmitError(message);
+    } finally {
+      setSubmitLoading(false);
+    }
+  };
+
   return (
     <DashboardShell role="faculty" title="Eligibility" subtitle="Check student eligibility" userName={user?.full_name ?? "Faculty"}>
       <PageContainer>
         <SectionHeader title="Eligibility Checks" description="View prerequisite compliance for your students" />
+
+        <AnimatedCard delay={0.05} hover={false}>
+          <form onSubmit={handleSubmit} className="space-y-4">
+            <div className="grid grid-cols-1 md:grid-cols-4 gap-3">
+              <div>
+                <label className="block text-xs text-neutral-500 mb-1">Student</label>
+                <select
+                  value={selectedStudentId}
+                  onChange={(e) => setSelectedStudentId(e.target.value)}
+                  className="w-full px-3 py-2 bg-neutral-950 border border-neutral-800 rounded-lg text-sm text-white"
+                >
+                  <option value="">Select student</option>
+                  {students.map((s) => (
+                    <option key={String(s.id)} value={String(s.id)}>
+                      {s.full_name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className="block text-xs text-neutral-500 mb-1">Completed course</label>
+                <select
+                  value={completedCourseId}
+                  onChange={(e) => setCompletedCourseId(e.target.value)}
+                  className="w-full px-3 py-2 bg-neutral-950 border border-neutral-800 rounded-lg text-sm text-white"
+                >
+                  <option value="">Select course</option>
+                  {courses.map((c) => (
+                    <option key={c.id} value={c.id}>
+                      {c.code} - {c.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className="block text-xs text-neutral-500 mb-1">Marks</label>
+                <input
+                  type="number"
+                  min={0}
+                  value={marks}
+                  onChange={(e) => setMarks(e.target.value)}
+                  className="w-full px-3 py-2 bg-neutral-950 border border-neutral-800 rounded-lg text-sm text-white"
+                  placeholder="e.g. 78"
+                />
+              </div>
+              <div>
+                <label className="block text-xs text-neutral-500 mb-1">Target course</label>
+                <select
+                  value={targetCourseId}
+                  onChange={(e) => setTargetCourseId(e.target.value)}
+                  className="w-full px-3 py-2 bg-neutral-950 border border-neutral-800 rounded-lg text-sm text-white"
+                >
+                  <option value="">Select target</option>
+                  {courses.map((c) => (
+                    <option key={c.id} value={c.id}>
+                      {c.code} - {c.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </div>
+
+            <div className="flex items-center gap-3">
+              <button
+                type="submit"
+                disabled={submitLoading}
+                className="px-4 py-2 rounded-lg text-sm font-semibold bg-violet-600 text-white disabled:opacity-60"
+              >
+                {submitLoading ? "Saving..." : "Save marks & check eligibility"}
+              </button>
+              {submitError && <span className="text-sm text-red-400">{submitError}</span>}
+            </div>
+
+            {submitResult && (
+              <div className="mt-2 rounded-lg border border-neutral-800 bg-neutral-900/60 p-3">
+                <div className="flex items-center justify-between">
+                  <div>
+                    <p className="text-sm text-white font-semibold">{submitResult.student}</p>
+                    <p className="text-xs text-neutral-500">{submitResult.course}</p>
+                  </div>
+                  <Badge variant={submitResult.eligible ? "success" : "error"}>
+                    {submitResult.eligible ? "Eligible" : "Blocked"}
+                  </Badge>
+                </div>
+                <div className="mt-3 space-y-2">
+                  {submitResult.prerequisites.map((p, idx) => (
+                    <div key={idx} className="flex items-center justify-between text-xs">
+                      <span className={p.completed ? "text-emerald-400" : "text-red-400"}>
+                        {p.completed ? "Met" : "Missing"}
+                      </span>
+                      <span className="text-neutral-300">{p.name}</span>
+                      <span className="text-neutral-500">{p.grade ?? "—"}</span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+          </form>
+        </AnimatedCard>
 
         <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
           <motion.div

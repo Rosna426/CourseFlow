@@ -52,7 +52,7 @@ async function fetchEligibilityMap(params?: {
   studentId?: string | number;
   courseIds?: string[];
 }): Promise<Map<string, EligibilityRow>> {
-  let query = supabase.from("eligibility").select("*");
+  let query = supabase.from("eligibility").select("*").order("eligibility_id", { ascending: false });
 
   if (params?.studentId) {
     query = query.eq("student_id", Number(params.studentId));
@@ -67,7 +67,10 @@ async function fetchEligibilityMap(params?: {
 
   const map = new Map<string, EligibilityRow>();
   for (const row of (data ?? []) as EligibilityRow[]) {
-    map.set(`${row.student_id}:${row.course_id}`, row);
+    const key = `${row.student_id}:${row.course_id}`;
+    if (!map.has(key)) {
+      map.set(key, row);
+    }
   }
   return map;
 }
@@ -79,6 +82,21 @@ export async function fetchEligibilityByStudent(studentId: string | number): Pro
     result[String(row.course_id)] = { grade: row.grade, status: row.status };
   }
   return result;
+}
+
+export async function upsertEligibilityMarks(params: {
+  studentId: string | number;
+  courseId: string | number;
+  marksObtained: number;
+}): Promise<void> {
+  const payload = {
+    student_id: Number(params.studentId),
+    course_id: Number(params.courseId),
+    marks_obtained: params.marksObtained,
+  };
+
+  const { error } = await supabase.from("eligibility").insert(payload);
+  if (error) throw error;
 }
 
 export async function fetchUsers(params?: {
